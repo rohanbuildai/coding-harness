@@ -1,29 +1,39 @@
 
 """
-My Coding Harness - Phase 2
-Agent loop, tool execution, conversation history and interactive chat mode.
+My Coding Harness - Phase 3
+Agent loop, conversation history, interactive chat,
+file writing, command execution and permission handling.
 """
 
 import argparse
 import json
 import os
 import platform
+import subprocess
 import sys
 import time
 import urllib.error
 import urllib.request
+import signal
 
 
 MAX_STEPS = 20
 MAX_RATE_LIMIT_RETRIES = 3
+MAX_OUTPUT_LENGTH = 10000
+
+# Permission bypass is enabled only when --yes is supplied.
+AUTO_APPROVE = False
 
 
 class LLMError(Exception):
     """Raised when the LLM API cannot complete a request."""
 
 
+# -------------------- ENVIRONMENT CONFIGURATION --------------------
+
 def load_dotenv(path):
     """Load environment variables from a .env file."""
+
     if not os.path.exists(path):
         return
 
@@ -42,7 +52,8 @@ def load_dotenv(path):
             )
 
 
-# Tools available to the model
+# -------------------- TOOL DEFINITIONS --------------------
+
 TOOLS = [
     {
         "type": "function",
@@ -63,9 +74,55 @@ TOOLS = [
                 "required": ["path"]
             }
         }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": (
+                "Create a file or completely overwrite an existing file. "
+                "Creates missing parent directories."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path of the file to write."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Complete content to write."
+                    }
+                },
+                "required": ["path", "content"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": (
+                "Execute a shell command in the current project folder. "
+                "Returns stdout, stderr and the exit code."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute."
+                    }
+                },
+                "required": ["command"]
+            }
+        }
     }
 ]
 
+
+# -------------------- LLM API COMMUNICATION --------------------
 
 def call_llm(base_url, api_key, model, messages, tools):
     """Send a request to the LLM API."""
@@ -90,6 +147,7 @@ def call_llm(base_url, api_key, model, messages, tools):
     )
 
     for attempt in range(MAX_RATE_LIMIT_RETRIES):
+
         try:
             with urllib.request.urlopen(request, timeout=120) as response:
                 return json.loads(
@@ -97,6 +155,7 @@ def call_llm(base_url, api_key, model, messages, tools):
                 )
 
         except urllib.error.HTTPError as exc:
+
             error_body = exc.read().decode(
                 "utf-8", errors="replace"
             )
@@ -122,10 +181,50 @@ def call_llm(base_url, api_key, model, messages, tools):
     raise LLMError("API error 429: rate limit reached after retries.")
 
 
-# -------------------- TOOL IMPLEMENTATION --------------------
+# -------------------- PERMISSION HANDLING --------------------
+
+def ask_permission(question):
+    """
+    Ask the user before performing a potentially risky operation.
+
+    --yes automatically approves.
+    EOF and every answer other than y/yes are treated as denial.
+    """
+
+    if AUTO_APPROVE:
+        return True
+
+    print(question + " [y/N] ", end="", flush=True)
+
+    try:
+        answer = input()
+
+    except EOFError:
+        return False
+
+    return answer.strip().lower() in ("y", "yes")
+
+
+# -------------------- OUTPUT MANAGEMENT --------------------
+
+def truncate_output(text, limit=MAX_OUTPUT_LENGTH):
+    """Limit tool output to avoid unnecessarily large LLM context."""
+
+    if len(text) <= limit:
+        return text
+
+    remaining = len(text) - limit
+
+    return (
+        text[:limit]
+        + "\n[output truncated: {} more characters]".format(remaining)
+    )
+
+
+# -------------------- TOOL IMPLEMENTATIONS --------------------
 
 def read_file(path):
-    """Read a file from the current working directory."""
+    """Read a file without requiring permission."""
 
     try:
         with open(path, "r", encoding="utf-8") as f:
@@ -140,15 +239,139 @@ def read_file(path):
         )
 
 
+def write_file(path, content):
+    """Create or overwrite a file after obtaining permission."""
+
+    if not isinstance(content, str):
+        return "Error: file content must be a string."
+
+    question = (
+        "Allow write_file to {} ({} characters)?".format(
+            path, len(content)
+        )
+    )
+
+    if not ask_permission(question):
+        return "Denied: the user did not allow this write."
+
+    try:
+        parent = os.path.dirname(path)
+
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(content)
+
+        return "Wrote {} characters to {}".format(
+            len(content), path
+        )
+
+    except OSError as exc:
+        return "Error: could not write file '{}': {}".format(path, exc)
+
+
+def run_command(command):
+    """Execute a shell command and terminate its process tree on timeout."""
+
+    question = "Allow run_command: {} ?".format(command)
+
+    if not ask_permission(question):
+        return "Denied: the user did not allow this command."
+
+    try:
+        timeout = float(os.environ.get("LLM_COMMAND_TIMEOUT", "30"))
+
+        if timeout <= 0:
+            return "Error: LLM_COMMAND_TIMEOUT must be greater than zero."
+
+    except ValueError:
+        return "Error: LLM_COMMAND_TIMEOUT must be a valid number."
+
+    process = None
+
+    try:
+        process = subprocess.Popen(
+            command,
+            shell=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=(
+                subprocess.CREATE_NEW_PROCESS_GROUP
+                if os.name == "nt" else 0
+            ),
+            start_new_session=(os.name != "nt")
+        )
+
+        stdout, stderr = process.communicate(timeout=timeout)
+
+        output = (
+            "exit code: {}\n".format(process.returncode)
+            + stdout
+            + stderr
+        )
+
+        return truncate_output(output)
+
+    except subprocess.TimeoutExpired:
+
+        if process is not None and process.poll() is None:
+
+            if os.name == "nt":
+                # Windows: terminate the shell and all its child processes.
+                try:
+                    subprocess.run(
+                        [
+                            "taskkill",
+                            "/F",
+                            "/T",
+                            "/PID",
+                            str(process.pid)
+                        ],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=5,
+                        check=False
+                    )
+                except (subprocess.TimeoutExpired, OSError):
+                    process.kill()
+
+            else:
+                # Linux/macOS: terminate the complete process group.
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+            try:
+                process.communicate(timeout=2)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+
+        return (
+            "Error: command timed out after {} seconds".format(timeout)
+        )
+
+    except OSError as exc:
+        return "Error: could not execute command: {}".format(exc)
+
+# -------------------- TOOL REGISTRY --------------------
+
 TOOL_FUNCTIONS = {
-    "read_file": read_file
+    "read_file": read_file,
+    "write_file": write_file,
+    "run_command": run_command
 }
 
 
 def execute_tool(name, arguments_json):
     """
-    Execute a tool requested by the model.
-    Tool errors are returned to the model instead of crashing the program.
+    Find and execute the requested tool.
+    Convert all tool execution errors into strings.
     """
 
     try:
@@ -183,10 +406,24 @@ def build_system_prompt():
     return (
         "You are a coding assistant running in the user's terminal.\n"
         "Current working directory: {}\n"
-        "Operating system: {}\n"
-        "You can use tools to read files. Use tools instead of guessing "
-        "about file contents.\n"
-        "Keep your answers short and clear."
+        "Operating system: {}\n\n"
+
+        "You can use the following tools:\n"
+        "- read_file: Read files from the project.\n"
+        "- write_file: Create or completely overwrite files.\n"
+        "- run_command: Execute terminal commands.\n\n"
+
+        "Important instructions:\n"
+        "- Use read_file instead of guessing about file contents.\n"
+        "- To change a file, write its complete new content "
+        "using write_file.\n"
+        "- After writing code, run it or its tests using run_command.\n"
+        "- Read errors and fix problems when necessary.\n"
+        "- Commands must work on the current operating system.\n"
+        "- Never claim an operation succeeded unless the tool confirms it.\n"
+        "- Respect permission denials. Do not repeatedly request "
+        "the same denied action.\n"
+        "- Keep your answers short and clear."
     ).format(
         os.getcwd(),
         platform.system()
@@ -232,7 +469,7 @@ def agent_loop(messages, base_url, api_key, model):
 
         tool_calls = message.get("tool_calls") or []
 
-        # Preserve the complete assistant message
+        # Preserve assistant message and its tool calls
         assistant_message = {
             "role": "assistant",
             "content": message.get("content")
@@ -247,7 +484,7 @@ def agent_loop(messages, base_url, api_key, model):
         if not tool_calls:
             return message.get("content") or ""
 
-        # Execute every tool call in this response
+        # Execute every tool call in the response
         for tool_call in tool_calls:
 
             try:
@@ -268,7 +505,7 @@ def agent_loop(messages, base_url, api_key, model):
 
             result = execute_tool(name, arguments)
 
-            # Send the tool result back to the model
+            # Send tool result back to the model
             messages.append({
                 "role": "tool",
                 "tool_call_id": call_id,
@@ -281,30 +518,25 @@ def agent_loop(messages, base_url, api_key, model):
 # -------------------- INPUT HANDLER --------------------
 
 def handle_input(line, messages, base_url, api_key, model):
-    """
-    Handle user input and slash commands.
-    Returns False when the user requests /exit.
-    """
+    """Handle user input and slash commands."""
 
     line = line.strip()
 
     if not line:
         return True
 
-    # Handle slash commands before calling the model
+    # Handle slash commands locally
     if line.startswith("/"):
 
-        command = line.split()[0]
-
-        if command == "/exit" and line == "/exit":
+        if line == "/exit":
             return False
 
-        elif command == "/clear" and line == "/clear":
+        elif line == "/clear":
             del messages[1:]
             print("Conversation cleared.")
             return True
 
-        elif command == "/help" and line == "/help":
+        elif line == "/help":
             print(
                 "Available commands:\n"
                 "/help  - Show this help message\n"
@@ -317,7 +549,7 @@ def handle_input(line, messages, base_url, api_key, model):
             print("Unknown command: {}".format(line))
             return True
 
-    # Normal user message
+    # Add user message to conversation history
     messages.append({
         "role": "user",
         "content": line
@@ -339,6 +571,8 @@ def handle_input(line, messages, base_url, api_key, model):
 # -------------------- MAIN FUNCTION --------------------
 
 def main():
+
+    global AUTO_APPROVE
 
     # Load environment variables
     load_dotenv(".env")
@@ -374,9 +608,18 @@ def main():
         help="Send one prompt and exit instead of starting interactive chat"
     )
 
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Automatically approve file writes and shell commands"
+    )
+
     args = parser.parse_args()
 
-    # One persistent conversation history
+    # Enable permission bypass only when --yes is supplied
+    AUTO_APPROVE = args.yes
+
+    # Create one persistent conversation history
     messages = [
         {
             "role": "system",
