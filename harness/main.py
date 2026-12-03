@@ -50,8 +50,58 @@ def load_dotenv(path):
             key, value = line.split("=", 1)
             os.environ.setdefault(key.strip(), value.strip().strip('"').strip("'"))
 
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file from the project and return its contents.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file, relative to the project folder"
+                    }
+                },
+                "required": ["path"]
+            }
+        }
+    }
+]
 
-def call_llm(base_url, api_key, model, messages):
+def read_file(path): #read_file(path="notes.txt")
+    try:
+        with open(path, "r", encoding="utf-8") as file:
+            return file.read()
+
+    except OSError as e:
+        return f"Error: {e}"
+
+TOOL_FUNCTIONS = {
+    "read_file": read_file
+}
+
+
+def execute_tool(name, arguments_json):
+    try:
+        arguments = json.loads(arguments_json)
+
+        if name not in TOOL_FUNCTIONS:
+            return f"Error: unknown tool {name}"
+
+        print(
+            f"  -> {name}({arguments_json})",
+            file=sys.stderr
+        )
+
+        return TOOL_FUNCTIONS[name](**arguments) # python executes effectively as read_file(path="notes.txt")
+
+    except (ValueError, TypeError, KeyError) as e:
+        return f"Error executing tool: {e}"
+
+
+def call_llm(base_url, api_key, model, messages, tools):
     """
     Send a Chat Completions request and return the parsed JSON response.
 
@@ -65,6 +115,7 @@ def call_llm(base_url, api_key, model, messages):
     body = {
         "model": model,
         "messages": messages,
+        "tools" : tools
     }
     request = urllib.request.Request(
         url,
@@ -135,14 +186,48 @@ def main():
     ]
 
     try:
-        # Send request
-        data = call_llm(base_url, api_key, model, messages)
+        data = call_llm(base_url, api_key, model, messages, TOOLS)
+        message = data["choices"][0]["message"]
 
-        # Extract model response
-        reply = data["choices"][0]["message"]["content"]
-        print(reply)
+        tool_calls = message.get("tool_calls", [])
 
-        # Task 5: Display token usage on stderr
+        if tool_calls:
+
+            # Preserve the assistant's tool-call message
+            messages.append({
+                "role": "assistant",
+                "content": message.get("content"),
+                "tool_calls": tool_calls
+            })
+
+            # Execute each requested tool
+            for tool_call in tool_calls:
+                function = tool_call["function"]
+
+                result = execute_tool(
+                    function["name"],
+                    function["arguments"]
+                )
+
+                messages.append({
+                    "role": "tool",
+                    "tool_call_id": tool_call["id"],
+                    "content": str(result)
+                })
+
+            # Send tool results back to the model
+            data = call_llm(
+                base_url,
+                api_key,
+                model,
+                messages,
+                TOOLS
+            )
+
+            message = data["choices"][0]["message"]
+
+        print(message.get("content") or "")
+
         usage = data.get("usage", {})
 
         print(
@@ -153,7 +238,7 @@ def main():
 
         return 0
 
-    except LLMError as e:
+    except (LLMError, KeyError, ValueError, TypeError) as e:
         print(f"Error: {e}", file=sys.stderr)
         return 1
 
